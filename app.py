@@ -8,6 +8,7 @@ import socket
 import io
 import json
 import datetime
+import uuid
 import google.generativeai as genai
 
 # ==========================================
@@ -29,7 +30,7 @@ except ImportError:
     VISION_AVAILABLE = False
 
 @st.cache_data(show_spinner=False)
-def extract_text_with_vision(file_path):
+def extract_text_with_vision_bytes(image_bytes: bytes):
     if not VISION_AVAILABLE:
         return "[시스템 알림]: google-cloud-vision 라이브러리가 설치되지 않았습니다."
     try:
@@ -39,13 +40,19 @@ def extract_text_with_vision(file_path):
             client = vision.ImageAnnotatorClient(credentials=credentials)
         else:
             client = vision.ImageAnnotatorClient()
-        with io.open(file_path, 'rb') as image_file:
-            content = image_file.read()
-        image = vision.Image(content=content)
+        image = vision.Image(content=image_bytes)
         response = client.document_text_detection(image=image)
         if response.error.message:
             return f"[Vision API 에러]: {response.error.message}"
         return response.full_text_annotation.text
+    except Exception as e:
+        return f"[Vision API 실행 오류]: {e}"
+
+def extract_text_with_vision(file_path):
+    try:
+        with io.open(file_path, 'rb') as image_file:
+            content = image_file.read()
+        return extract_text_with_vision_bytes(content)
     except Exception as e:
         return f"[Vision API 실행 오류]: {e}"
 
@@ -707,20 +714,26 @@ def main():
         if key not in st.session_state:
             st.session_state[key] = None if key != "local_file_paths" else []
 
-    # 🔥 [V5.9.30 패치: 구글 서버 캐시 자동 복구 (새로고침 방어)]
-    # 앱 재시작 시 메모리가 지워져도, 구글 서버에 살아있는 내 캐시를 찾아 자동으로 다시 연결합니다.
+    # 🔥 [멀티 작업자 완벽 격리 패치]: 브라우저 접속 세션별 고유 ID 발급 (타 작업자 데이터 혼용 원천 차단)
+    if "session_uid" not in st.session_state:
+        st.session_state["session_uid"] = uuid.uuid4().hex[:8]
+    session_uid = st.session_state["session_uid"]
+    my_qc_cache_display_name = f"food_qc_cache_{session_uid}"
+
+    # 🔥 [구글 서버 캐시 자동 복구 (공용 법령 캐시만 공유 + 개별 제품 캐시는 내 세션 ID만 매칭)]
     if "law_cache_name" not in st.session_state:
         st.session_state["law_cache_name"] = None
     if "qc_cache_name" not in st.session_state:
         st.session_state["qc_cache_name"] = None
         
     try:
-        # 서버에 현재 존재하는 캐시 목록을 순회하며 내 캐시의 이름표(ID)를 갱신
-        for cache in genai.caching.CachedContent.list():
-            if cache.display_name == "law_qc_cache":
-                st.session_state["law_cache_name"] = cache.name
-            elif cache.display_name == "food_qc_cache":
-                st.session_state["qc_cache_name"] = cache.name
+        # 법령 캐시(law_qc_cache)는 공용 연결하되, 제품 시안/라벨 캐시는 오직 내 고유 세션 이름표와 일치할 때만 연결!
+        if not st.session_state.get("law_cache_name") or not st.session_state.get("qc_cache_name"):
+            for cache in genai.caching.CachedContent.list():
+                if cache.display_name == "law_qc_cache":
+                    st.session_state["law_cache_name"] = cache.name
+                elif cache.display_name == my_qc_cache_display_name:
+                    st.session_state["qc_cache_name"] = cache.name
     except Exception as e:
         pass
 
@@ -852,7 +865,7 @@ def main():
     st.markdown("<h1>Label Guard AI <span style='font-size:0.5em; color:#64748b;'>식품 패키지 무결점 검증 시스템 (V5.9.30 Ultimate)</span></h1>", unsafe_allow_html=True)
     
     current_product = st.session_state.get("current_product_name", "지정되지 않음")
-    st.markdown(f"#### **현재 타겟 제품:** `{current_product}`")
+    st.markdown(f"#### **현재 타겟 제품:** `{current_product}` &nbsp;<span style='font-size:0.75em; color:#64748b;'>(독립 세션 ID: `{session_uid}`)</span>", unsafe_allow_html=True)
     st.markdown("<hr class='hide-on-print'>", unsafe_allow_html=True)
 
     with st.sidebar:
@@ -886,6 +899,14 @@ def main():
                                     up = genai.get_file(up.name)
                                 uploaded_laws.append(up)
                             
+                            # 기존 공용 법령 캐시 중복 적재 방지 후 재생성
+                            try:
+                                for c in genai.caching.CachedContent.list():
+                                    if c.display_name == "law_qc_cache":
+                                        c.delete()
+                            except Exception:
+                                pass
+
                             # 시스템 프롬프트와 룰북 포함해서 캐시 생성
                             law_cache_contents = uploaded_laws + [f"\n\n========================================\n[식품 QC 마스터 룰북]\n{RULE_BOOK_FULL}"]
                             law_cache = genai.caching.CachedContent.create(
@@ -989,17 +1010,24 @@ def main():
                     if not ocr_text.startswith("[시스템 알림]"):
                         content_parts.append(f"\n[Vision API 정밀 스캔 텍스트 원본]:\n{ocr_text}\n")
 
-                for attempt in range(3):
+                try:
+                    for attempt in range(3):
+                        try:
+                            up = genai.upload_file(file_path)
+                            while up.state.name == "PROCESSING":
+                                time.sleep(2)
+                                up = genai.get_file(up.name) 
+                            content_parts.append(up)
+                            return idx, content_parts
+                        except Exception as e:
+                            if attempt == 2: return idx, [f"[업로드 에러] {label}: {e}"]
+                            time.sleep(3)
+                finally:
                     try:
-                        up = genai.upload_file(file_path)
-                        while up.state.name == "PROCESSING":
-                            time.sleep(2)
-                            up = genai.get_file(up.name) 
-                        content_parts.append(up)
-                        return idx, content_parts
-                    except Exception as e:
-                        if attempt == 2: return idx, [f"[업로드 에러] {label}: {e}"]
-                        time.sleep(3)
+                        if os.path.exists(file_path):
+                            os.remove(file_path)
+                    except Exception:
+                        pass
 
             results = []
             with ThreadPoolExecutor(max_workers=5) as executor:
@@ -1013,13 +1041,24 @@ def main():
 
         if st.button("전체 시스템 파일 연동 및 캐싱"):
             with st.spinner("파일을 구글 서버에 연동 중입니다... (Vision OCR 추출 포함)"):
-                # 🔥 [꼬임 방지 핫픽스]: 기존 제품 캐시가 남아있으면 먼저 완전히 삭제하여 과거 데이터 난입 차단
+                # 🔥 [멀티 작업자 격리 핫픽스]: 타 작업자의 캐시는 절대 건드리지 않고, 오직 '내 세션(session_uid)'의 이전 제품 캐시만 삭제!
                 try:
+                    old_my_cache = st.session_state.get("qc_cache_name")
+                    if old_my_cache:
+                        try:
+                            genai.caching.CachedContent.get(old_my_cache).delete()
+                        except Exception:
+                            pass
                     for c in genai.caching.CachedContent.list():
-                        if c.display_name == "food_qc_cache":
+                        if c.display_name == my_qc_cache_display_name:
                             c.delete()
                 except Exception:
                     pass
+
+                # 새 제품 연동 시 내 세션의 이전 탭 판정 결과 및 캐시 포인터 초기화 (전후 제품 혼용 방지)
+                st.session_state["qc_cache_name"] = None
+                for r_key in ["result_tab1", "result_tab2", "result_tab3", "result_tab4", "result_tab5", "result_summary"]:
+                    st.session_state[r_key] = None
 
                 t_upload_start = time.time()
                 content, paths = get_uploaded_content()
@@ -1032,14 +1071,15 @@ def main():
                         cache_contents = content + [f"\n\n========================================\n[식품 QC 마스터 룰북]\n{RULE_BOOK_FULL}"]
                         cache = genai.caching.CachedContent.create(
                             model=f"models/{MODEL_NAME}",
-                            display_name="food_qc_cache",
+                            display_name=my_qc_cache_display_name,
                             system_instruction=SYSTEM_PROMPT,
                             contents=cache_contents,
                             ttl=datetime.timedelta(minutes=60)
                         )
                         st.session_state["qc_cache_name"] = cache.name
-                        st.success(f"파일 연동 완료! (소요시간: {time.time() - t_upload_start:.1f}초)")
+                        st.success(f"파일 연동 완료! [세션 {session_uid} 전용 격리 캐시 적용] (소요시간: {time.time() - t_upload_start:.1f}초)")
                     except Exception as e:
+                        st.session_state["qc_cache_name"] = None
                         st.warning(f"캐싱 건너뜀 (일반 모드로 진행): {e}")
 
     # ==========================================
