@@ -111,6 +111,109 @@ def fix_markdown_table(text):
     return text
 
 # ==========================================
+# [한국 표준시(KST) 고정 및 파이썬 날짜·연도 기계 선검증 엔진]
+# ==========================================
+KST_TZ = datetime.timezone(datetime.timedelta(hours=9))
+
+def collect_text_sources_for_date_audit(uploaded_list, *extra_texts):
+    texts = []
+    if uploaded_list:
+        for item in uploaded_list:
+            if isinstance(item, str) and item.strip():
+                texts.append(item)
+    for t in extra_texts:
+        if isinstance(t, str) and t.strip():
+            texts.append(t)
+    return texts
+
+def build_python_date_audit_fact_sheet(text_sources, ref_dt=None):
+    if ref_dt is None:
+        ref_dt = datetime.datetime.now(KST_TZ)
+    today = ref_dt.date()
+    combined = "\n".join([t for t in text_sources if isinstance(t, str) and t.strip()])
+
+    lines_out = [
+        f"[파이썬 KST 날짜 선검증 팩트 시트 (기준일: {today.strftime('%Y-%m-%d')}, 한국 표준시 KST — AI 임의 암산·번복 절대 금지)]",
+        f"- 시간축 절대 기준: 오늘 날짜는 {today.year}년 {today.month}월 {today.day}일입니다. 연도 비교 시 {today.year - 1}년 이하 모든 날짜(예: {today.year - 1}.12.28 등)와 {today.year}년 {today.month}월 {today.day}일 이전 날짜는 이미 종료된 '과거 완료 시점'입니다."
+    ]
+    if not combined.strip():
+        return "\n".join(lines_out)
+
+    def _safe_date(y, m, d):
+        try:
+            y_i, m_i, d_i = int(y), int(m), int(d)
+            if 1950 <= y_i <= 2100 and 1 <= m_i <= 12 and 1 <= d_i <= 31:
+                return datetime.date(y_i, m_i, d_i)
+        except Exception:
+            return None
+        return None
+
+    # 1) 전체 일자 구간 (예: 2013.12.30~2025.12.28, 2013년 12월 30일부터 2025년 12월 28일까지)
+    range_full_pat = re.compile(
+        r'(?<!\d)(19\d{2}|20\d{2})\s*(?:[\.\-/]|년)\s*(\d{1,2})\s*(?:[\.\-/]|월)\s*(\d{1,2})\s*일?\s*(?:~|～|∼|-|–|—|부터)\s*'
+        r'(19\d{2}|20\d{2})\s*(?:[\.\-/]|년)\s*(\d{1,2})\s*(?:[\.\-/]|월)\s*(\d{1,2})\s*일?(?!\d)'
+    )
+    seen_ranges = set()
+    for m in range_full_pat.finditer(combined):
+        raw = m.group(0).strip()
+        d1 = _safe_date(m.group(1), m.group(2), m.group(3))
+        d2 = _safe_date(m.group(4), m.group(5), m.group(6))
+        if d1 and d2 and d1 <= d2 and (d1, d2) not in seen_ranges:
+            seen_ranges.add((d1, d2))
+            days_span = (d2 - d1).days + 1
+            approx_years = days_span / 365.25
+            cal_years_inclusive = d2.year - d1.year + 1
+            if d2 < today:
+                diff_end = (today - d2).days
+                status = f"종료일({d2.isoformat()})이 오늘({today.isoformat()})보다 {diff_end}일 전인 [과거 완료 기간 확정] ➔ 절대 미래 연도/미래 시점 오타로 지적 금지"
+            elif d2 == today:
+                status = f"종료일({d2.isoformat()})이 오늘({today.isoformat()}) 당일인 [현재 완료 기간]"
+            else:
+                diff_end = (d2 - today).days
+                status = f"종료일({d2.isoformat()})이 오늘({today.isoformat()})보다 {diff_end}일 후인 [미래 시점 포함 기간]"
+            lines_out.append(
+                f"  * 감지된 기간 `{raw}` ➔ {d1.isoformat()} ~ {d2.isoformat()} | {status} | "
+                f"총 {days_span:,}일(만 {approx_years:.2f}년 상당; 연말 주간 패널 회계연도 기준 약 {round(approx_years)}개년 / 달력 연도 걸침 {cal_years_inclusive}개년)"
+            )
+
+    # 2) 연도 구간 (예: 2021-2025년, 2014~2025년, 2021~2025)
+    range_year_pat = re.compile(
+        r'(?<![\d\-\./])(19[7-9]\d|20[0-4]\d)\s*년?\s*(?:~|～|∼|-|–|—)\s*(19[7-9]\d|20[0-4]\d)\s*년?(?![\d\-\./])'
+    )
+    seen_yr_ranges = set()
+    for m in range_year_pat.finditer(combined):
+        raw_yr = m.group(0).strip()
+        y1, y2 = int(m.group(1)), int(m.group(2))
+        if 1970 <= y1 <= y2 <= 2050 and (y1, y2) not in seen_yr_ranges:
+            seen_yr_ranges.add((y1, y2))
+            yr_cnt = y2 - y1 + 1
+            if y2 < today.year:
+                st_txt = f"종료 연도({y2}년) < 현재 연도({today.year}년) ➔ [과거 완료 연도 구간 확정] (절대 미래 연도로 오판 금지)"
+            elif y2 == today.year:
+                st_txt = f"종료 연도({y2}년) == 현재 연도({today.year}년) ➔ [당해 연도 포함 구간]"
+            else:
+                st_txt = f"종료 연도({y2}년) > 현재 연도({today.year}년) ➔ [미래 연도 포함 구간]"
+            lines_out.append(f"  * 감지된 연도 구간 `{raw_yr}` ➔ 총 {yr_cnt}개 연도({y1}~{y2}) | {st_txt}")
+
+    # 3) 개별 연·월·일 (예: 2025.12.28, 2026년 4월 9일, 2030년 12월 31일)
+    single_date_pat = re.compile(
+        r'(?<!\d)(19\d{2}|20\d{2})\s*(?:[\.\-/]|년)\s*(\d{1,2})\s*(?:[\.\-/]|월)\s*(\d{1,2})\s*일?(?!\d)'
+    )
+    seen_dates = set()
+    for m in single_date_pat.finditer(combined):
+        dt = _safe_date(m.group(1), m.group(2), m.group(3))
+        if dt and dt not in seen_dates:
+            seen_dates.add(dt)
+            if dt < today:
+                lines_out.append(f"  * 감지된 일자 `{dt.isoformat()}` ➔ 오늘({today.isoformat()}) 기준 {(today - dt).days}일 전 [과거 시점 확정] (미래 시점 오판 절대 금지)")
+            elif dt == today:
+                lines_out.append(f"  * 감지된 일자 `{dt.isoformat()}` ➔ 오늘({today.isoformat()}) [당일 시점]")
+            else:
+                lines_out.append(f"  * 감지된 일자 `{dt.isoformat()}` ➔ 오늘({today.isoformat()}) 기준 {(dt - today).days}일 후 [미래 시점] (소비기한·법정 유예기한·계약 만료일이면 적법, 과거 실적 조사 종료일이면 오기재 확인)")
+
+    return "\n".join(lines_out)
+
+# ==========================================
 # [첨가물 표 4, 5, 6 하드코딩 DB]
 # ==========================================
 ADDITIVE_TABLE_4 = [
@@ -432,9 +535,14 @@ RULE_BOOK_FULL = """
 
 **Rule 50. [원액/추출물 고형분 의무 표시 강제 룰]**
    - 앞면에 함량(%) 강조 시 반드시 '고형분 함량(%)' 병기 강제.
+   - 🛑 **[성상 구분 및 3자(주표시면 ↔ 정보표시면 원재료명 ↔ 원료 스펙 서류) 수치 교차검증 강제]**:
+     1) **[대상 성상 구분]**: 「식품등의 표시기준」 [별지 1] 1. 가. 3) 가) 및 1. 바. 4)에 따라 제품명이나 주표시면·기타면에 함량(%)을 표시한 원재료가 **'추출물(추출액)', '농축액'(농축과즙 등 포함), 또는 두유류의 '원액두유(두류고형분)'**인 경우 반드시 해당 원재료의 함량(%)과 함께 **'고형분 함량(%)'(고형분 측정이 어려운 경우 '배합함량(%)')**을 병기해야 합니다(누락 시 🚨부적합). 단, 추출·농축액이 아닌 단순 원물이나 100% 원물 분쇄 분말(예: `검은콩분말 0.2%(검은콩 100%, 국산)`)은 고형분 병기 의무 대상이 아니므로 고형분이 없어도 합법(✅) 처리하십시오(단, 추출분말로서 서류상 고형분/덱스트린 부형제가 구분된 복합 추출원료는 서류 기준 대조).
+     2) **[주표시면 ↔ 정보표시면(원재료명 란) 1:1 수치 동기화]**: 뒷면 정보표시면 `원재료명` 란에서 [Rule 58]에 따라 함량 및 고형분 표기를 통째로 생략한 경우는 합법(✅)이나, 뒷면 `원재료명` 란에도 고형분(%)(또는 두류고형분/배합함량 %)을 기재했는데 주표시면의 수치와 단 0.1%라도 불일치하면(예: 앞면 `고형분 10%` vs 뒷면 `고형분 7%`) 즉시 **🚨부적합**으로 적발하십시오.
+     3) **[시안 ↔ 원료 증빙서류(원료 한글표시사항·규격서·배합비) 고형분 스펙 대조]**: 단순히 시안에 `'고형분 OO%'` 글자가 적혀 있다는 이유만으로 합격(✅) 처리하는 것을 절대 금지합니다. 반드시 업로드된 원료 한글표시사항·원료규격서(또는 배합비 원료 스펙란)의 실제 고형분(%)/Brix 스펙과 대조하여 [Rule 51] 기준으로 판정하고, 만약 해당 원료의 고형분 스펙을 확인할 수 있는 서류가 미제출되었다면 임의 합격 처리하지 말고 무조건 **⚠️확인 요망**("시안에 고형분 OO% 병기는 확인되나, 원료 규격서/한글표시사항 미제출로 실제 원료 고형분 수치와의 일치 여부 실무 확인 필요")으로 판정하십시오.
 
 **Rule 51. [고형분(Brix) 보수적 표기 예외]**
    - 시안 수치가 서류 스펙보다 낮으면 합법(✅).
+   - 🛑 **[상한 초과 과장 표기 무관용 적발]**: 시안(주표시면·정보표시면·기타면)에 표기된 고형분(%)(또는 두류고형분·Brix·배합함량 %) 수치가 원료 한글표시사항·원료규격서상의 실제 고형분(또는 규격 범위 상한치/기준치)과 정확히 일치하거나 생산 편차 방어를 위해 서류 스펙보다 낮게 보수적 표기된 경우는 완벽한 합법(✅)이나, 서류 스펙보다 단 **0.01%라도 높게(부풀려) 표기**되어 있다면 명백한 거짓·과장 표시이므로 즉시 **🚨부적합** 처리하십시오.
 
 **Rule 53. [주표시면 원재료명 노출에 따른 함량 및 폰트 강제 룰]**
    - 패키지 앞면(주표시면) 텍스트 스캔 시 특정 원재료명이 발견되면 다음 투트랙으로 깐깐하게 검증하십시오.
@@ -678,6 +786,13 @@ RULE_BOOK_FULL = """
 
 **Rule 116. [자사 법적 명칭(제조원) 엄격 검증 룰]**
 - 🛑 [제조원 타겟 스캔]: 정보표시면 등의 영업소 명칭 구역을 검증할 때, 시안의 '제조원' 란에 '연세우유'라고만 기재되어 있다면 즉시 🚨부적합 처리하십시오. 당사의 정확한 법적 명칭은 '연세대학교 연세유업'입니다. 텍스트 스캔 시 '제조원' 등에 '연세우유'가 발견되면 "법적 영업소 명칭(제조원)은 '연세우유'가 아닌 '연세대학교 연세유업'이어야 합니다"라고 강력히 지적하십시오. (단, 전면 브랜드 로고 디자인으로서의 '연세우유' 표기나 일반 마케팅 문구는 예외로 허용함)
+
+**Rule 117. [날짜·연도 시점 판정(KST 기준) 및 시장조사·1위·인증 기간 증빙 대조 강제 룰]**
+- 🛑 **[1단계 - 파이썬 KST 날짜 선검증 팩트 시트 절대 복종 (사전학습 시점 환각 원천 차단)]**: AI 모델의 사전학습 시점(2024년 등) 관성에 빠져 이미 지나간 연도·날짜(예: 2025.12.28, 2021-2025년, 2026년 상반기 등)를 '미래 연도 오기재'로 환각 판정하는 것을 엄격히 금지합니다. 날짜·연도의 과거/현재/미래 시점 판정은 반드시 프롬프트 상단에 주입된 **`[파이썬 KST 날짜 선검증 팩트 시트]`**의 기계적 계산 결과를 그대로 따르십시오. 파이썬 엔진이 `[과거 시점 확정]` 또는 `[과거 완료 기간 확정]`으로 판정한 날짜를 두고 '미래 시점 오타'라며 🚨부적합 처리하거나 이전 연도(예: 2024년)로 낮추라고 지시하는 행위를 절대 금지합니다.
+- 🛑 **[2단계 - 시장조사·판매 1위·수상·인증 기간 검증 원칙 (부당광고 고시 제2조제4호나목 동기화)]**: 패키지에 `'OO년 연속 1위'`, `'판매 1위'` 등의 마케팅 강조와 조사 근거 각주(예: `*월드패널 바이 뉴머레이터 2013.12.30~2025.12.28 한국 국산콩 두유 금액 점유율 기준`)가 있을 경우 다음과 같이 판정하십시오.
+  1) **[증빙서류 최우선 대조]**: 업로드된 공식 증빙서류(조사기관 면책 동의서·데이터 인증서 등)의 데이터 기간·카테고리·측정 지표와 시안의 각주 기간이 일치하고 종료일이 오늘(KST) 이전이면 완벽한 합법(**✅ 적합**)으로 판정하십시오.
+  2) **[회계연도·주간 패널 기간 산식 인정]**: 소비자 가구 패널(월드패널 바이 뉴머레이터 등) 연간 조사는 주(Week) 단위 회계연도(FY)로 집계되므로 시작일이 직전 연도 말일(예: `2013.12.30~2025.12.28` ➔ `2014년~2025년` 총 12개 연간 데이터, 약 4,382일 = 만 12.00년)로 걸치는 것이 정상입니다. 이를 단순 달력 연도 뺄셈 오류나 `12년 연속` 모순으로 오판하지 마십시오.
+  3) **[증빙서류 미제출 시 보류 원칙]**: 조사기간 종료일이 오늘(KST) 이전이고 조사기관·기간·기준이 명시되어 있으나 해당 조사기관 증빙서류만 업로드되지 않은 경우, 허위·과장 광고(🚨)로 단정하지 말고 **⚠️ 확인 요망**("조사기관·조사기간 명시는 확인되나, 공식 조사 증빙서류 원본과의 기간·조사대상·제조사 기준 일치 여부 실무 확인 필요")으로 안내하십시오. 오직 실제 오늘(KST)보다 미래의 날짜를 과거 완료 실적 종료일로 잘못 적은 경우나 증빙서류의 실제 기간과 불일치하는 경우에만 **🚨 부적합** 처리하십시오.
 """
 
 def get_sliced_rules(rule_numbers):
@@ -708,10 +823,10 @@ def get_sliced_rules(rule_numbers):
 # ==========================================
 # 탭별 맞춤형 룰 타겟팅 (V5.9.21 룰 업데이트 적용)
 # ==========================================
-TAB1_RULES = [2, 3, 9, 12, 17, 18, 19, 21, 24, 43, 46, 50, 53, 56, 57, 62, 63, 66, 68, 71, 72, 84, 86, 87, 88, 94, 95, 96, 99, 100, 101, 103, 105, 106, 107, 108, 109, 112, 113, 114, 116]
-TAB2_RULES = [1, 2, 4, 5, 8, 9, 12, 13, 14, 16, 20, 28, 29, 30, 34, 35, 37, 38, 39, 42, 43, 44, 45, 47, 48, 51, 53, 54, 60, 61, 64, 65, 70, 85, 89, 90, 91, 95, 101, 106, 107, 108, 109, 113, 114, 116]
-TAB3_RULES = [3, 6, 10, 11, 23, 24, 25, 26, 27, 31, 32, 33, 40, 41, 42, 43, 55, 68, 79, 80, 82, 83, 97, 98, 106, 114, 115]
-TAB4_RULES = [3, 7, 12, 15, 17, 19, 20, 21, 22, 24, 36, 43, 56, 58, 59, 73, 74, 75, 76, 77, 78, 81, 86, 92, 93, 99, 103, 105, 106, 107, 108, 110, 111, 113, 114, 116]
+TAB1_RULES = [2, 3, 9, 12, 17, 18, 19, 21, 24, 43, 46, 50, 51, 53, 56, 57, 62, 63, 66, 68, 71, 72, 84, 86, 87, 88, 94, 95, 96, 99, 100, 101, 103, 105, 106, 107, 108, 109, 112, 113, 114, 116, 117]
+TAB2_RULES = [1, 2, 4, 5, 8, 9, 12, 13, 14, 16, 20, 28, 29, 30, 34, 35, 37, 38, 39, 42, 43, 44, 45, 47, 48, 51, 53, 54, 60, 61, 64, 65, 70, 85, 89, 90, 91, 95, 101, 106, 107, 108, 109, 113, 114, 116, 117]
+TAB3_RULES = [3, 6, 10, 11, 23, 24, 25, 26, 27, 31, 32, 33, 40, 41, 42, 43, 55, 68, 79, 80, 82, 83, 97, 98, 106, 114, 115, 117]
+TAB4_RULES = [3, 7, 12, 15, 17, 19, 20, 21, 22, 24, 36, 43, 50, 51, 56, 58, 59, 73, 74, 75, 76, 77, 78, 81, 86, 92, 93, 99, 103, 105, 106, 107, 108, 110, 111, 113, 114, 116, 117]
 
 RULES_TAB1 = "[탭 1. 주표시면 관련 핵심 룰]\n" + get_sliced_rules(TAB1_RULES)
 RULES_TAB2 = "[탭 2. 정보표시면/원재료명 관련 핵심 룰]\n" + get_sliced_rules(TAB2_RULES)
@@ -722,11 +837,12 @@ RULES_TAB4 = "[탭 4. 기타면/측면 관련 핵심 룰]\n" + get_sliced_rules(
 # 메인 앱 로직
 # ==========================================
 def main():
-    current_year = datetime.datetime.now().year
-    current_date = datetime.datetime.now().strftime("%Y년 %m월 %d일")
+    now_kst = datetime.datetime.now(KST_TZ)
+    current_year = now_kst.year
+    current_date = now_kst.strftime("%Y년 %m월 %d일")
 
     # 기존 session_state 초기화 코드
-    for key in ["result_tab1", "result_tab2", "result_tab3", "result_tab4", "result_tab5", "result_summary", "uploaded_content", "local_file_paths"]:
+    for key in ["result_tab1", "result_tab2", "result_tab3", "result_tab4", "result_tab5", "result_summary", "result_tab7_rd", "uploaded_content", "rd_spec_content", "rd_spec_sig", "local_file_paths"]:
         if key not in st.session_state:
             st.session_state[key] = None if key != "local_file_paths" else []
 
@@ -984,6 +1100,11 @@ def main():
         report_docs = st.file_uploader("시험성적서 (영양성분 검증용)", type=["pdf", "jpg", "png"], accept_multiple_files=True)
         label_docs = st.file_uploader("원료 스펙 (원재료 대조용)", type=["pdf", "jpg", "png"], accept_multiple_files=True)
         recipe_docs = st.file_uploader("배합비/레시피 데이터", type=["pdf", "jpg", "png"], accept_multiple_files=True)
+
+        st.markdown("---")
+        st.markdown("### 4. 연구소 표시사항서 (비교 알람 전용 · 선택)")
+        st.caption("※ 1~6번 탭(법규·한글라벨·성적서 판정 및 캐시)에는 연동되지 않으며, [7. 표시사항서 비교(알람)] 탭에서만 단독 대조됩니다.")
+        rd_spec_docs = st.file_uploader("연구소 표시사항서 (PDF/이미지)", type=["pdf", "jpg", "png", "jpeg"], accept_multiple_files=True, key="rd_spec_uploader")
         
         with st.expander("수동 텍스트 입력 (선택사항)", expanded=False):
             st.info("텍스트가 빽빽해 인식이 어려울 경우 직접 복붙해 주세요.")
@@ -1073,7 +1194,7 @@ def main():
 
                 # 새 제품 연동 시 내 세션의 이전 탭 판정 결과 및 캐시 포인터 초기화 (전후 제품 혼용 방지)
                 st.session_state["qc_cache_name"] = None
-                for r_key in ["result_tab1", "result_tab2", "result_tab3", "result_tab4", "result_tab5", "result_summary"]:
+                for r_key in ["result_tab1", "result_tab2", "result_tab3", "result_tab4", "result_tab5", "result_summary", "result_tab7_rd", "rd_spec_content", "rd_spec_sig"]:
                     st.session_state[r_key] = None
 
                 t_upload_start = time.time()
@@ -1170,7 +1291,7 @@ def main():
                 return extracted_text_combined
 
             def run_pass18():
-                p = f"[PASS 1.8 - 초정밀 맞춤법/띄어쓰기 스캐너]\n당신은 국립국어원 소속 깐깐한 교정 전문가다. 법적 판단은 하지 마라.\n다음 원본 텍스트 단위를 분석하여, 1) 명사 간 띄어쓰기 오류(예: '제품상단'->'제품 상단'), 2) 괄호 앞뒤 불필요한 공백(예: '등 )'->'등)'), 3) 단어 오탈자, 4) 어색한 주의문구(예: '냉장보관 하시거나' -> '냉장 보관하시거나')를 무자비하게 모두 찾아내어 지적하라.\n[원본]\n{extracted_text_combined}"
+                p = f"[PASS 1.8 - 초정밀 맞춤법/띄어쓰기 스캐너]\n[시스템 현재 한국 표준시(KST) 기준일]: {current_date} (현재 기준 연도: {current_year}년)\n당신은 국립국어원 소속 깐깐한 교정 전문가다. 법적 판단은 하지 마라.\n🛑[연도·날짜 시점 평가 절대 금지]: 텍스트에 포함된 연도나 날짜(예: 2025.12.28, 2021-2025년, {current_year}년 등)의 과거/미래 시점 적정성이나 조사기간 숫자는 맞춤법 검사의 대상이 아니므로 절대 오류·오타로 지적하거나 언급하지 마라.\n다음 원본 텍스트 단위를 분석하여, 1) 명사 간 띄어쓰기 오류(예: '제품상단'->'제품 상단'), 2) 괄호 앞뒤 불필요한 공백(예: '등 )'->'등)'), 3) 단어 오탈자, 4) 어색한 주의문구(예: '냉장보관 하시거나' -> '냉장 보관하시거나')를 무자비하게 모두 찾아내어 지적하라.\n[원본]\n{extracted_text_combined}"
                 model_flash = genai.GenerativeModel(MODEL_NAME_FLASH, system_instruction=SYSTEM_PROMPT)
                 for _ in range(3):
                     try: return get_safe_text(model_flash.generate_content([p], generation_config=generation_config))
@@ -1191,10 +1312,21 @@ def main():
         # ==========================================
         t_pass2_start = time.time()
         pass2_context = f"\n[정제본]\n{verified_text}\n[맞춤법 결과]\n{pass18_result}\n" if extract_missions_list else ""
+        date_audit_fact_sheet = build_python_date_audit_fact_sheet(
+            collect_text_sources_for_date_audit(
+                st.session_state.get("uploaded_content"),
+                verified_text,
+                extracted_text_combined,
+                st.session_state.get("manual_target"),
+                st.session_state.get("manual_compare"),
+            ),
+            now_kst,
+        )
         
         pass2_prompt = f"""
 [PASS 2 - 룰 판정 전용 명령]
-[시스템 현재 날짜 및 기준 연도]: {current_date}
+[시스템 현재 날짜 및 기준 연도]: {current_date} (한국 표준시 KST 기준, 현재 연도: {current_year}년)
+{date_audit_fact_sheet}
 [제품유형]: {st.session_state.get("product_type", "일반식품")}
 [검토모드]: {st.session_state.get("inspection_mode", "단품")}
 [증빙서류 형태]: {st.session_state.get("doc_type", "통합 엑셀/PDF")}
@@ -1250,8 +1382,17 @@ def main():
             
         generation_config = genai.types.GenerationConfig(temperature=0.0, max_output_tokens=65536)
         
+        summary_date_fact_sheet = build_python_date_audit_fact_sheet(
+            collect_text_sources_for_date_audit(
+                st.session_state.get("uploaded_content"),
+                st.session_state.get("manual_target"),
+                st.session_state.get("manual_compare"),
+            ),
+            now_kst,
+        )
         dynamic_prompt = f"""
-        [시스템 현재 날짜 및 기준 연도]: {current_date}
+        [시스템 현재 날짜 및 기준 연도]: {current_date} (한국 표준시 KST 기준, 현재 연도: {current_year}년)
+        {summary_date_fact_sheet}
         [제품유형]: {st.session_state.get("product_type", "일반식품")}\n[검토모드]: {st.session_state.get("inspection_mode", "단품")}\n[우리 공장 알레르기 마스터 목록]: {st.session_state.get("factory_allergens", "")}
         ========================================\n{prompt_text}
         """
@@ -1318,14 +1459,14 @@ def main():
     # 탭 UI 
     # ==========================================
     st.markdown("### 시안 구간별 정밀 검토")
-    tab1, tab2, tab3, tab4, tab5, tab6 = st.tabs(["1. 주표시면", "2. 정보표시면", "3. 영양성분표", "4. 기타면/측면", "5. AI 법무 스캔", "6. 종합 보고서"])
+    tab1, tab2, tab3, tab4, tab5, tab6, tab7 = st.tabs(["1. 주표시면", "2. 정보표시면", "3. 영양성분표", "4. 기타면/측면", "5. AI 법무 스캔", "6. 종합 보고서", "7. 표시사항서 비교(알람)"])
 
     with tab1:
         if st.button("주표시면 분석 시작", key="btn_main"):
             with st.spinner("데이터 스캔 및 판정 중 (최적의 3분할 미션 스캔)..."):
                 missions = [
                     "[미션 1. 마케팅 텍스트 및 원료 하위 전성분(Deep-BOM) 전수 스캔]: '주표시면'으로 업로드된 **모든 이미지(주표시면 1, 2, 3 등)**의 텍스트를 각각 추출하십시오. 🛑 [초정밀 스캔 경고]: 쉼표(,), 마침표(.), 띄어쓰기 등 아주 작은 문장부호나 기호도 절대 임의로 삭제하거나 문맥에 맞게 교정하지 마십시오. 이미지에 찍힌 픽셀의 형태소를 100% 원문 그대로 추출해야 합니다. 팩 모양에 의해 반쪽씩 나뉘어 찍힌 이미지라면 문맥을 합쳐서 하나의 면으로 인식하십시오. 양쪽 면(앞/뒤)의 의무 표기 내용이 일치하는지 비교할 준비를 하고, 모든 마케팅·배제 클레임 진위 검증(Rule 2, 17, 19, 24, 99)을 위해 ① 뒷면의 '원재료명' 란 전체와 ② 업로드된 **모든 증빙서류(통합 배합비의 복합원재료 전성분란, 개별 원료 한글표시사항, 원료규격서 등 — 특히 완제품 라벨에 하위 성분이 생략되는 향료·5% 미만 복합원재료·혼합제제 포함)의 '원재료명/제품명', '식품유형', '하위 구성성분(원료명 및 성분명) 전체'**를 단 한 글자도 누락 없이 전수 추출하십시오.",
-                    "[미션 2. 수치 교차 및 서류 검증]: 1) 뒷면/영양성분표 이미지를 스캔하여 '총 내용량' 및 '총 열량(kcal)', 앞면의 '% 기준치'를 추출하십시오. 2) 업로드된 서류에서 주표시면에 강조된 성분의 투입량(%)과 실측값(mg/g)을 정확히 추출하십시오.",
+                    "[미션 2. 수치 교차 및 서류(투입량·고형분·성적서) 검증]: 1) 뒷면/영양성분표 이미지를 스캔하여 '총 내용량' 및 '총 열량(kcal)', 앞면의 '% 기준치', 그리고 뒷면 '원재료명' 란에 기재된 원액·추출물·농축액의 함량(%) 및 '고형분(두류고형분/배합함량) %' 수치를 정확히 추출하십시오. 2) 업로드된 모든 서류(배합비, 원료 한글표시사항, 원료규격서, 시험성적서)에서 주표시면(제품명 포함)에 강조된 원재료·성분의 배합 투입량(%), 원료 자체의 '고형분 함량(%) / 당도(Brix) / 원물 배합함량(%)', 그리고 영양·기능성분 실측값(mg/g)을 하나도 빠짐없이 추출하십시오.",
                     "[미션 3. 디자인 마크 및 시선 흐름 추적]: 1) '국가 공인 인증(HACCP)', '유기농 마크'를 앞면에서 먼저 찾고, 없으면 타 면(측/후면)을 순차 스캔하여 발견 시 위치를 명시하십시오(모든 면 미발견 시에만 '해당 없음'). 2) K-MILK 로고 하단, 바코드 구석에 'MADE IN KOREA'나 '한국산' 텍스트가 숨어있는지 샅샅이 스캔하십시오."
                 ]
                 
@@ -1379,11 +1520,11 @@ def main():
 | **세트포장 앞면 총내용량/열량** | [Rule 3] | | |
 | **세트포장 수량(X입/개) 기재 확인** | [Rule 57] | | |
 | **다포장 낱팩 복붙 여부** | [Rule 68] | | |
-| **원액/추출물 고형분 병기** | [Rule 50] | | |
+| **원액/추출물 고형분 병기 및 서류·뒷면 수치 일치** | [Rule 50, 51] | (※ 제품명·주표시면에 사용된 원액두유·추출물·농축액에 대해 ① 고형분(또는 배합함량) % 병기 유무뿐 아니라, ② 뒷면 정보표시면 원재료명 란에 고형분이 기재된 경우 앞·뒷면 수치 1:1 일치 여부[불일치 시 🚨부적합, 뒷면 통째 생략은 합법], ③ 원료 한글표시사항·규격서상 실제 고형분/Brix 대비 `시안 고형분 ≤ 서류 스펙` 충족 여부[서류 초과 과장 시 🚨부적합, 스펙 서류 부재 시 임의 합격 금지 및 ⚠️ 확인 요망]까지 3자 대조 결과를 수치를 적시하여 판정할 것. 단순 원물/100% 원물분말은 면제) | |
 | **영양강조 컷오프(4대 조건)** | [Rule 21, 52] | (※ 사전 연산 4-A의 4대 조건 O/X 결과를 바탕으로 단 1개라도 PASS면 합법 처리할 것. 어떤 기준으로 통과했는지 수식 명시) | |
 | **마케팅 강조 문구 팩트체크 (전면 Cross-Check)** | [Rule 17, 19, 88, 99] | (※ 앞면에 '무(ZERO)', '무첨가', '100%' 등의 마케팅 클레임이 존재한다면 사전 연산 결과를 종합하여 모순 적발할 것. 특히 '무첨가/Free' 문구 발견 시 단순 미배합 여부만 적지 말고 [Rule 17]의 부당광고 고시 제2조제3호·제5호가목 단서 4단계 법리 및 최종제품 불검출·15일 이내 실증 의무를 명시하여 판정할 것) | |
 | **무당/무가당 주변 열량 및 감미료 병기 의무** | [Rule 24] | (※ 사전 연산의 시각적 거리 측정 결과를 바탕으로, 가장 큰 무가당 강조 표시 '바로 주변'에 열량과 감미료 문구가 둘 다 있는지 깐깐하게 검증하여 사유 작성) | |
-| **국가 공인 인증(HACCP 등) 텍스트 및 마케팅 검증** | [Rule 56, 86] | (※ Rule 56 강제 적용: HACCP 마크 발견 시 마크 상단 인증 텍스트를 스캔하여 판정할 것. 상단 '안전관리인증'(하단 '식품의약품안전처' 기관명 포함 통합 도안)은 일반식품·축산물 모두 공용 합법(✅)이며, 개별 표기 시에만 제품유형에 맞게 '축산물안전관리인증' 또는 '식품안전관리인증' 매칭 여부를 교차 검증하여 축산물에 '식품안전관리인증'이 적힌 경우 등 불일치 시 🚨부적합) | |
+| **국가 공인 인증(HACCP 등) 텍스트 및 마케팅 검증** | [Rule 56, 86, 117] | (※ Rule 56 강제 적용: HACCP 마크 발견 시 마크 상단 인증 텍스트를 스캔하여 판정할 것. 상단 '안전관리인증'(하단 '식품의약품안전처' 기관명 포함 통합 도안)은 일반식품·축산물 모두 공용 합법(✅)이며, 개별 표기 시에만 제품유형에 맞게 '축산물안전관리인증' 또는 '식품안전관리인증' 매칭 여부를 교차 검증하여 축산물에 '식품안전관리인증'이 적힌 경우 등 불일치 시 🚨부적합. 또한 시장조사·1위·인증 조사기간 연도 검증 시 상단 [파이썬 KST 날짜 선검증 팩트 시트] 및 [Rule 117]을 준수하여 오늘 이전의 과거 완료 날짜를 미래 연도로 오판 금지) | |
 | **유기농/친환경 마크 및 CMYK 색상 검증** | [Rule 84, 96] | (※ 마크 색상 일러스트 원본 확인바람 문구 필수 출력) | |
 | **'MADE IN KOREA' 숨김 텍스트 스캔** | [Rule 94] | (※ K-MILK 마크 하단 등 구석구석 스캔하여 발견 시 즉시 검증) | |
 | **고카페인 액상음료 의무 표시** | [Rule 105] | (※ 액상음료 중 카페인 0.15mg/mL 이상 시 앞면 '고카페인 함유' 및 총 함량 스캔) | |
@@ -1453,6 +1594,7 @@ def main():
                 10. 🛑 **[Rule 109 충돌 방어 강제 명령]**: 제품명에 '농산물 명칭(예: 약콩)'이 쓰인 경우, Rule 1(98% 특례)에 의해 하위 원료(예: 약콩분말)의 원산지 표기가 면제된 것처럼 보여도 **절대 면제시키지 마십시오.** 단, 해당 원료가 Rule 5(5% 미만 복합원재료)에 의해 하위 성분 기재 자체가 통째로 생략된 상황에서만 합법(✅) 처리하십시오. 앞면에 원산지를 적었더라도, 뒷면 원재료명 란에 누락되었다면 🚨부적합 처리하고 "정보표시면 원재료명 란에 기재 필수"라고 사유를 명시하십시오.
                 11. 🛑 **[하위성분 전개와 원산지 표시 독립의 법칙]**: 배합비 5% 미만 복합원재료(Rule 5)는 '하위 원재료의 명칭'을 안 적어도 될 뿐, '원산지' 기재 의무를 면제해주는 것이 절대 아닙니다. 5% 미만이라 하위 명칭이 생략되었더라도, 해당 원료가 제품명에 연동되었거나 Rank B 3순위 내라면 그 원료의 '원산지'는 무조건 적어야 🚨부적합을 피할 수 있습니다.
                 12. 🛑 **[5% 미만 환각(Hallucination) 절대 금지]**: 배합비(%) 서류가 제출되지 않아 정확한 투입 비율을 알 수 없는 상황에서, 시안에 복합원재료의 하위 성분이 안 적혀 있다고 해서 "5% 미만이라서 생략했다"고 AI가 임의로 기정사실화하여 ✅적합 처리하는 것을 엄격히 금지합니다. 증명할 수 없다면 반드시 "실제 배합비가 5% 미만이 맞는지 실무자 확인 요망"이라며 ⚠️확인 요망으로 판정하십시오.
+                13. 🛑 **[원재료명 내 원액·추출물·농축액 '고형분(%)' 수치 3자 대조 (Rule 50, 51 적용)]**: 정보표시면 원재료명 란에 `원액두유 OO%(두류고형분 OO%)`, `OO추출물 OO%(고형분 OO%)`, `OO농축액(고형분 OO%)` 등 고형분이나 배합함량 수치가 표기되어 있을 경우, 단순히 원료명만 매칭하지 말고 ① 주표시면(앞면)에 표기된 동일 원료의 고형분(%) 수치와 1:1로 일치하는지(불일치 시 🚨부적합), ② 업로드된 원료 한글표시사항·규격서상의 고형분(Brix) 수치 대비 과장 표기(`시안 수치 > 서류 스펙` ➔ 🚨부적합)가 없는지 함께 대조하여 사유란에 명시하십시오(원료 스펙 서류 미제출로 고형분 확인 불가 시 ⚠️확인 요망).
                 """
 
                 judgment_prompt = "<pre_calc>\n"
@@ -1751,7 +1893,7 @@ def main():
 | **부분 이미지 누락 보류 판정** | [Rule 92] | | | |
 | **다포장/외포장 소비기한 오인 방지 검증** | [Rule 110] | | (※ 외포장 시안일 경우 "제품상단 표기일까지" 등 오인 여부 확인) | |
 | **살균/멸균 의무표시 문구** | [Rule 114] | | (※ 특정 식품유형 시 패키지 전면 스캔하여 표기 유무 검증) | |
-| **국가 공인 인증(HACCP 등) 텍스트 및 마케팅 검증** | [Rule 56, 86] | | (※ 기타/측면에 HACCP 마크 발견 시 마크 상단 인증 텍스트를 스캔할 것. 상단 '안전관리인증'(하단 '식품의약품안전처' 기관명 포함 통합 도안)은 일반식품·축산물 모두 공용 합법(✅)이며, 우유·가공유 등 축산물에 상단 '식품안전관리인증' 표기 시에만 🚨부적합 처리) | |
+| **국가 공인 인증(HACCP 등) 텍스트 및 마케팅 검증** | [Rule 56, 86, 117] | | (※ 기타/측면에 HACCP 마크 발견 시 마크 상단 인증 텍스트를 스캔할 것. 상단 '안전관리인증'(하단 '식품의약품안전처' 기관명 포함 통합 도안)은 일반식품·축산물 모두 공용 합법(✅)이며, 우유·가공유 등 축산물에 상단 '식품안전관리인증' 표기 시에만 🚨부적합 처리. 또한 기타/측면의 시장조사·판매 1위·인증 근거 문구의 조사기간 연도 검증 시 상단 [파이썬 KST 날짜 선검증 팩트 시트] 및 [Rule 117]을 준수하여 오늘 이전의 과거 완료 날짜를 미래 연도 오기재로 오판 절대 금지) | |
 
 ## 5. [기타면/측면 오탈자 및 띄어쓰기 점검]
 🛑 [절대 명령]: Pass 1.8의 무자비한 맞춤법 스캔 결과를 바탕으로 명백한 글자 오류나 미세한 띄어쓰기 오류, 괄호 공백 등이 있다면 반드시 아래 표에 기재하십시오. 없다면 '특이사항 없음'으로 기재하십시오.
@@ -1788,6 +1930,7 @@ def main():
 8. **['무첨가/Free' 및 '천연/자연' 표시·광고의 부당광고 고시 4단계 + 하위 전성분 역추적 검증 (유권해석 반영)]**: 시안에 '보존료 無첨가', '합성향료 무첨가' 등 특정 성분 무첨가나 '천연/자연(Natural)' 표시가 있을 경우, 단순히 완제품 표면 원재료명이나 배합비 상위 원료명만 보고 판단하지 마십시오. ⓪ 먼저 업로드된 모든 원료 증빙서류(통합 배합비 전성분란, 향료·5% 미만 복합원재료·혼합제제의 한글표시사항 하위 성분 포함)를 역추적하여 해당 배제 성분이나 합성향료·화학적합성품이 하위 용제·부형제·캐리오버로 잠복해 있는지 확인하고, ① 「식품첨가물의 기준 및 규격」상 해당 식품유형 및 살균·멸균 공정(예: 과·채음료는 가열제품만 안식향산류 4종 허용, 비가열제품은 금지)에서 실제 사용 가능한 첨가물인지(「식품등의 부당한 표시 또는 광고의 내용 기준」 제2조제3호가목·나목), ② 특정 식품첨가물의 정식 고시 명칭을 명확히 표시했는지(제2조제3호사목), ③ 미사용 성분 강조 금지 원칙에도 불구하고 사용 가능한 첨가물을 사용하지 않고 최종 제품에 함유·검출되지 않는 경우로서 소비자 판단을 돕기 위한 예외 허용 요건(제2조제5호가목 단서 및 시행령 [별표 1] 제6호)에 부합하는지, ④ 원료 이행·천연유래(베리류·적포도 유래 안식향산 등)를 포함해 최종 제품 불검출 및 15일 이내 실증자료 제출 의무(「식품 등의 표시·광고에 관한 법률」 제9조)가 전제됨을 법률 조항에 입각하여 판정하십시오.
 9. **[알레르기 유발물질 26종 확대 개정 및 연세유업 자사 공장 14종 기준 강제 적용 (최신 개정법 우선)]**: 캐시된 구형 시행규칙 PDF [별표 2]에 22종만 적혀 있더라도, 현행 개정 「식품 등의 표시·광고에 관한 법률 시행규칙」 [별표 2]에 따라 법정 알레르기 유발물질은 **기존 22종에 '들깨, 참깨, 아몬드, 캐슈너트' 4종이 추가된 총 26종**을 기준으로 감사하십시오. 또한 제조원이 '연세대학교 연세유업(자사)'인 제품은 `[직접 투입 알레르기] + [혼입 우려(교차오염) 알레르기]`의 합집합이 당사 개정 마스터 14종(**대두, 땅콩, 우유, 알류, 밀, 복숭아, 토마토, 호두, 메밀, 잣, 참깨, 들깨, 아몬드, 캐슈너트** — 기존 '아황산류'는 자사 교차오염 대상에서 제외됨)과 정확히 일치하는지 검증하여, 구형 도안처럼 자사 교차오염 문구에 '아황산류'가 남아 있거나 신규 4종(들깨·참깨·아몬드·캐슈너트)이 누락된 경우 즉시 🚨부적합으로 적발하십시오.
 10. **[영양정보표 화이트리스트(시행규칙 제6조제2항·별표 5) vs 일반 성분 표시(표시기준 별지1 제1호사목) 범용 분기]**: 일반식품·축산물의 영양성분 표시서식도안(영양정보표 테두리 내부)에는 시행규칙 제6조제2항의 9대 의무 영양성분, [별표 5]에 명시된 29종(식이섬유, 리놀레산, 알파-리놀렌산, EPA와 DHA의 합, 비타민 13종, 나트륨 제외 무기질 12종), 그리고 표시기준상 탄수화물 하위 구분이 허용된 당알코올·알룰로오스·타가토스만 기재할 수 있습니다(특수영양식품·특수의료용도식품 제외). 따라서 시안의 제품명·주표시면·기타면에 위 화이트리스트와 일치하지 않는 명칭(예: 오메가3/오메가3지방산, DHA 단독, BCAA·아미노산류, 콜라겐, 락토페린, 루테인, 타우린 등 모든 비법정 일반 성분)이 강조된 경우, 이는 「식품등의 표시기준」 [별지 1] 제1호사목에 따라 영양정보표 외부에 명칭과 함량(중량·용량)을 표시하는 일반 성분이며 영양정보표 내부 기재 대상이 아닙니다. 설령 시험성적서가 '알파리놀렌산' 등 구성 성분명으로 발급되었더라도 시안에 '오메가3지방산' 등 비법정 명칭으로만 표기되었다면 뒷면 영양정보표에 기재하지 않은 것이 완벽한 적법이므로 절대 영양성분표 누락으로 과잉 적발하지 마십시오(반대로 비법정 성분이 영양정보표 테두리 내부에 기재된 경우에만 서식 위반으로 🚨부적합 적발).
+11. **[날짜·연도 시점 판정(한국 표준시 KST 기준) 및 시장조사·1위·인증 기간 감사 원칙]**: 프롬프트 최상단에 제공된 `[시스템 현재 날짜 및 기준 연도]`와 `[파이썬 KST 날짜 선검증 팩트 시트]`를 절대적 시간 기준으로 삼으십시오. 사전학습 시점 관성에 빠져 오늘(KST) 이전의 과거 완료 날짜(예: 2025.12.28, 2021-2025년 등)를 '미래 연도 오기재'로 환각 적발하는 것을 엄격히 금지합니다. 또한 「식품등의 부당한 표시 또는 광고의 내용 기준」 제2조제4호나목에 따른 '1위' 등 우위 표시 감사 시 함께 업로드된 조사기관 공식 증빙서류(면책 동의서·인증서 등)의 데이터 기간과 일치하고 종료일이 오늘 이전이면 적법으로 판정하며, 주간 소비자 패널 조사의 회계연도 경계(예: 2013.12.30~2025.12.28 = FY14~FY25 만 12개년)를 연도 계산 오류로 오판하지 마십시오.
 </pre_calc>
 
 ## 5. [AI 법무팀 특별 감사 리포트 (9대 핵심 법령 전문 분석)]
@@ -1836,8 +1979,17 @@ def main():
                         cache = genai.caching.CachedContent.get(law_cache_name)
                         model = genai.GenerativeModel.from_cached_content(cached_content=cache)
                         
-                        # 모델(법령 탑재 완료)에게 개별 제품 시안(product_content)을 실시간으로 던져서 검토 지시
-                        payload = product_content + [free_style_prompt]
+                        # 모델(법령 탑재 완료)에게 개별 제품 시안(product_content) + 파이썬 KST 날짜 선검증 팩트 시트를 실시간 전달
+                        tab5_date_fact_sheet = build_python_date_audit_fact_sheet(
+                            collect_text_sources_for_date_audit(
+                                product_content,
+                                st.session_state.get("manual_target"),
+                                st.session_state.get("manual_compare"),
+                            ),
+                            now_kst,
+                        )
+                        tab5_time_header = f"[시스템 현재 날짜 및 기준 연도]: {current_date} (한국 표준시 KST 기준, 현재 연도: {current_year}년)\n{tab5_date_fact_sheet}\n\n"
+                        payload = product_content + [tab5_time_header + free_style_prompt]
                         response = model.generate_content(payload, generation_config=generation_config)
                         
                         st.session_state["result_tab5"] = fix_markdown_table(get_safe_text(response))
@@ -1863,6 +2015,122 @@ def main():
 """
                 st.session_state["result_summary"] = run_qc_model(summary_prompt)
         display_result(st.session_state["result_summary"], "종합보고서")
+
+    with tab7:
+        st.info("🔔 **[독립 비교 알람 전용 탭]**: 이 탭은 기존 법규 룰북·원료 한글라벨·시험성적서 판정(1~6번 탭)과 분리되어 작동합니다. 합격/부적합 판정이 아니라 **'현재 시안 표기 vs 연구소 표시사항서 표기'** 간의 차이점과 표시사항서 자체 오기재 의심 항목만 알람으로 안내합니다.")
+
+        def extract_design_only_from_uploaded(uploaded_list):
+            if not uploaded_list:
+                return []
+            design_parts = []
+            keep_chunk = False
+            for item in uploaded_list:
+                if isinstance(item, str) and item.startswith("### [") and item.endswith("] ###"):
+                    keep_chunk = item.startswith("### [시안_") or item.startswith("### [비교용_팩_")
+                if keep_chunk:
+                    design_parts.append(item)
+            return design_parts
+
+        def load_rd_spec_isolated(files):
+            rd_items = []
+            for i, f in enumerate(files):
+                ext = os.path.splitext(f.name)[1] or ".pdf"
+                with tempfile.NamedTemporaryFile(delete=False, suffix=ext) as tmp:
+                    tmp.write(f.getbuffer())
+                    tmp_path = tmp.name
+                label = f"연구소_표시사항서_{i+1}"
+                parts = [f"### [{label} ({f.name})] ###"]
+                if tmp_path.lower().endswith(('.png', '.jpg', '.jpeg')):
+                    ocr_txt = extract_text_with_vision(tmp_path)
+                    if not ocr_txt.startswith("[시스템 알림]"):
+                        parts.append(f"\n[Vision API 정밀 스캔 텍스트 원본]:\n{ocr_txt}\n")
+                try:
+                    for attempt in range(3):
+                        try:
+                            up = genai.upload_file(tmp_path)
+                            while up.state.name == "PROCESSING":
+                                time.sleep(2)
+                                up = genai.get_file(up.name)
+                            parts.append(up)
+                            break
+                        except Exception as e:
+                            if attempt == 2:
+                                parts.append(f"[업로드 에러] {label}: {e}")
+                            else:
+                                time.sleep(3)
+                finally:
+                    try:
+                        if os.path.exists(tmp_path):
+                            os.remove(tmp_path)
+                    except Exception:
+                        pass
+                rd_items.extend(parts)
+            return rd_items
+
+        if not rd_spec_docs:
+            st.warning("좌측 사이드바 **'4. 연구소 표시사항서 (비교 알람 전용 · 선택)'** 칸에 표시사항서 파일을 업로드하면 비교 알람을 실행할 수 있습니다. (업로드하지 않아도 1~6번 탭 검수에는 영향이 없습니다.)")
+        else:
+            if st.button("표시사항서 vs 시안 차이 알람 스캔 시작", key="btn_rd_compare"):
+                design_only_content = extract_design_only_from_uploaded(st.session_state.get("uploaded_content"))
+                if not design_only_content:
+                    st.warning("⚠️ 먼저 좌측 사이드바에서 패키지 시안을 업로드하고 **[전체 시스템 파일 연동 및 캐싱]**을 실행해 주세요.")
+                else:
+                    with st.spinner("패키지 시안(전체 면)과 연구소 표시사항서 간 표현 차이를 독립 스캔 중입니다..."):
+                        cur_sig = tuple((f.name, f.size) for f in rd_spec_docs)
+                        if st.session_state.get("rd_spec_sig") != cur_sig or not st.session_state.get("rd_spec_content"):
+                            st.session_state["rd_spec_content"] = load_rd_spec_isolated(rd_spec_docs)
+                            st.session_state["rd_spec_sig"] = cur_sig
+
+                        rd_system_instruction = """당신은 식품 패키지 시안과 연구소 작성 '표시사항서(의뢰서)' 사이의 텍스트·스펙 차이를 대조하여 실무자에게 알람(Notification)만 제공하는 비교 전용 어시스턴트입니다.
+[절대 원칙]:
+1. 연구소 표시사항서를 절대 '법적 정답지'로 간주하지 마십시오. 시안과 다르다고 해서 '🚨 부적합'이나 '위법' 판정을 내리는 것을 엄격히 금지합니다.
+2. 오직 '현재 시안에는 A로 표기되어 있는데, 연구소 표시사항서에는 B로 표현되어 있음'을 객관적 팩트로 나란히 보여주고 실무 확인 포인트만 안내하십시오.
+3. 연구소 표시사항서는 '주표시면'과 '기타표시면' 2개 구역으로만 뭉뚱그려 작성되는 경우가 많으므로, 표시사항서의 '기타표시면' 항목이 시안의 '정보표시면'이나 '측면/기타면' 어디에든 존재하면 절대 누락으로 오탐하지 말고 시안의 실제 발견 위치만 표기하십시오.
+4. 말줄임표(..., 이하 생략, 등)를 절대 사용하지 말고 원문 전체를 100% 그대로 타이핑하십시오."""
+
+                        rd_compare_prompt = f"""<pre_calc>
+## [사전 연산: 타겟 용량 매칭 및 전 면 교차 추적]
+1. 현재 업로드된 패키지 시안의 실제 용량·열량 규격은 무엇인가? (표시사항서에 190mL / 140mL 등 복수 용량이 합본 기재된 경우, 시안의 실제 용량과 일치하는 행만 비교 타겟으로 고정하고 다른 용량 행은 제외할 것): [ ]
+2. 시안 전체 면(주표시면, 정보표시면, 영양성분표, 기타면)에서 추출한 항목과 연구소 표시사항서의 모든 항목(제품명, 식품유형, 주표시면 원료·함량·고형분, 내용량·열량, 원재료명 순서·가감, 알레르기 표시란, 소비기한, 포장재질, 제조원/유통전문판매원, 보관방법, 품목보고번호, 주의 및 기타사항, 교차오염 문구, 분리배출, HACCP 등)을 1:1 매칭하시오.
+3. 연구소 표시사항서 자체에 오탈자(예: 참깨->참께), 투입 원료 대비 알레르기 표시란 누락, 또는 우리 공장 알레르기 마스터({st.session_state.get("factory_allergens", "")}) 대비 구형 교차오염 문구(예: 아황산류 잔존, 신규 4종 누락)가 있는지 점검하시오.
+</pre_calc>
+
+## 7. [시안 vs 연구소 표시사항서 비교 알람 리포트]
+
+### 7-1. 🔔 [중요 확인 알람 요약 (핵심 스펙 차이 & 표시사항서 자체 오류 의심)]
+- 단순 어미·표현 차이를 제외하고, **① 핵심 스펙 불일치**(원재료 추가/삭제[예: 특정 유지·추출물 삭제 미반영], 원액·추출물 함량% 및 고형분% 차이, 용량·열량 차이, 품목보고번호·살균/멸균·업소명 차이) 또는 **② 표시사항서 원본 자체 오류 의심**(표시사항서 내 오탈자, 투입 원료 알레르기 누락, 공장 마스터 14종 대비 구형 '아황산류' 잔존 등 연구소에 역으로 문서 수정을 요청해야 하는 사항)이 발견된 경우에만 아래 글머리기호로 핵심만 먼저 브리핑하십시오. 해당 사항이 없으면 '핵심 스펙 불일치 및 표시사항서 원본 오류 의심 항목 없음'으로 기재하십시오.
+
+### 7-2. 📋 [항목별 전수 대조 알람표 (시안 vs 표시사항서)]
+🛑 [절대 명령]: 알람 구분 칼럼에는 합격/부적합(✅/🚨) 기호를 절대 쓰지 말고, 반드시 아래 4가지 알람 태그 중 하나만 기재하십시오.
+- `🔔 핵심스펙 차이`: 원재료 가감·순서, 함량/고형분(%), 용량/열량, 품목보고번호, 업소명/주소, 살균/멸균 조건 등 실질 스펙이 다른 경우
+- `🛠️ 표시사항서 오류의심`: 시안은 정상·최신 기준에 부합하나 표시사항서 원본에 오탈자·알레르기 누락·구형 교차오염 문구 등이 적혀 있어 연구소 확인이 필요한 경우
+- `ℹ️ 표현/위치 차이`: 두 표현 모두 법적으로 통용 가능한 문구·기호·선택표기 차이(예: '용기 상단에 표시일까지' vs '상단부 표기일까지', '폴리에틸렌(내면)' vs '폴리에틸렌(PE)/빨대:PP', '재활용 어려움' 유무 등)이거나 표시사항서 구역명과 시안 인쇄 면만 다른 경우
+- `✔️ 일치`: 내용 동일
+
+| 구분 항목 | 현재 시안 표기 (발견 위치 병기) | 연구소 표시사항서 표기 | 알람 구분 | 실무 확인 가이드 (시안 표기 vs 표시사항서 표현 차이 설명) |
+|---|---|---|---|---|
+"""
+                        try:
+                            rd_model = genai.GenerativeModel(MODEL_NAME, system_instruction=rd_system_instruction)
+                            generation_config = genai.types.GenerationConfig(temperature=0.0, max_output_tokens=65536)
+                            safety_settings = [{"category": "HARM_CATEGORY_DANGEROUS_CONTENT", "threshold": "BLOCK_NONE"}]
+                            manual_ctx = ""
+                            if st.session_state.get("manual_target"):
+                                manual_ctx = f"\n[사용자 수동 입력 시안 텍스트]:\n{st.session_state['manual_target']}\n"
+                            rd_payload = (
+                                ["=== [1. 현재 패키지 시안 데이터 (원료라벨·성적서 제외 순수 시안)] ==="]
+                                + design_only_content
+                                + ([manual_ctx] if manual_ctx else [])
+                                + ["=== [2. 연구소 표시사항서 (비교 알람 대상 문서)] ==="]
+                                + st.session_state["rd_spec_content"]
+                                + [rd_compare_prompt]
+                            )
+                            resp = rd_model.generate_content(rd_payload, generation_config=generation_config, safety_settings=safety_settings)
+                            st.session_state["result_tab7_rd"] = fix_markdown_table(get_safe_text(resp))
+                        except Exception as e:
+                            st.error(f"표시사항서 비교 알람 스캔 중 오류 발생: {e}")
+
+        display_result(st.session_state.get("result_tab7_rd"), "표시사항서비교알람")
 
 if __name__ == "__main__":
     if check_password():
